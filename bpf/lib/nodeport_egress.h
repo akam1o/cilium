@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 /* Copyright Authors of Cilium */
+/* This file was not reviewed by a human before submission */
 
 #pragma once
 
@@ -164,6 +165,7 @@ nodeport_rev_dnat_fwd_ipv6(struct __ctx_buff *ctx, bool *snat_done,
 			   struct trace_ctx *trace, __s8 *ext_err __maybe_unused)
 {
 	struct bpf_fib_lookup_padded fib_params __maybe_unused = {};
+	bool needs_neigh __maybe_unused = false;
 	struct lb6_reverse_nat nat_info __align_stack_8;
 	struct ipv6_ct_tuple tuple __align_stack_8 = {};
 	fraginfo_t fraginfo = 0;
@@ -203,7 +205,8 @@ nodeport_rev_dnat_fwd_ipv6(struct __ctx_buff *ctx, bool *snat_done,
 	ipv6_addr_copy((union v6addr *)fib_params.l.ipv6_dst,
 		       &tuple.daddr);
 
-	ret = nodeport_fib_lookup_and_redirect(ctx, &fib_params, ext_err);
+	ret = nodeport_fib_lookup_and_redirect(ctx, &fib_params, ext_err,
+					       &needs_neigh);
 	if (ret != CTX_ACT_OK)
 		return ret;
 
@@ -224,6 +227,14 @@ skip_fib:
 			return ret;
 
 		*snat_done = true;
+#if defined(IS_BPF_HOST)
+		if (needs_neigh) {
+			ctx_snat_done_set(ctx);
+			return fib_do_redirect(ctx, true, &fib_params, true,
+					       BPF_FIB_LKUP_RET_NO_NEIGH,
+					       fib_params.l.ifindex, ext_err);
+		}
+#endif
 	}
 
 	return CTX_ACT_OK;
@@ -483,6 +494,7 @@ nodeport_rev_dnat_fwd_ipv4(struct __ctx_buff *ctx, bool *snat_done,
 			   struct trace_ctx *trace, __s8 *ext_err __maybe_unused)
 {
 	struct bpf_fib_lookup_padded fib_params __maybe_unused = {};
+	bool needs_neigh __maybe_unused = false;
 	int ret, l3_off = ETH_HLEN, l4_off;
 	struct lb4_reverse_nat nat_info;
 	struct ipv4_ct_tuple tuple = {};
@@ -521,7 +533,8 @@ nodeport_rev_dnat_fwd_ipv4(struct __ctx_buff *ctx, bool *snat_done,
 	fib_params.l.ipv4_src = nat_info.address;
 	fib_params.l.ipv4_dst = tuple.daddr;
 
-	ret = nodeport_fib_lookup_and_redirect(ctx, &fib_params, ext_err);
+	ret = nodeport_fib_lookup_and_redirect(ctx, &fib_params, ext_err,
+					       &needs_neigh);
 	if (ret != CTX_ACT_OK)
 		return ret;
 
@@ -547,6 +560,14 @@ skip_fib:
 			return ret;
 
 		*snat_done = true;
+#if defined(IS_BPF_HOST)
+		if (needs_neigh) {
+			ctx_snat_done_set(ctx);
+			return fib_do_redirect(ctx, true, &fib_params, true,
+					       BPF_FIB_LKUP_RET_NO_NEIGH,
+					       fib_params.l.ifindex, ext_err);
+		}
+#endif
 	}
 
 	return CTX_ACT_OK;

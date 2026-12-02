@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 /* Copyright Authors of Cilium */
+/* This file was not reviewed by a human before submission */
 
 #include <bpf/ctx/skb.h>
 #include "common.h"
@@ -16,6 +17,8 @@
 #define FRONTEND_IP_REMOTE_2	v4_svc_three
 #define FRONTEND_PORT		tcp_svc_one
 
+#define GATEWAY_IP		v4_node_two
+
 #define LB_IP			v4_node_one
 
 #define BACKEND_IP_LOCAL	v4_pod_one
@@ -31,6 +34,7 @@
 #define fib_lookup mock_fib_lookup
 
 static volatile const __u8 *client_mac = mac_one;
+static volatile const __u8 *gateway_mac = mac_six;
 static volatile const __u8 *lb_mac = mac_host;
 static volatile const __u8 *node_mac = mac_three;
 static volatile const __u8 *local_backend_mac = mac_four;
@@ -64,6 +68,15 @@ mock_tail_call_dynamic(struct __ctx_buff *ctx __maybe_unused,
 struct mock_settings {
 	__be16 nat_source_port;
 	bool fail_fib;
+	__u32 redirect_calls;
+	__u32 redirect_ifindex;
+	__u32 redirect_plen;
+	__u32 redirect_flags;
+	struct bpf_redir_neigh redirect_params;
+	bool redirect_has_params;
+	bool redirect_snat_done;
+	__be32 redirect_saddr;
+	__be16 redirect_sport;
 };
 
 struct {
@@ -112,6 +125,14 @@ long mock_fib_lookup(__maybe_unused struct __ctx_buff * volatile ctx, struct bpf
 		__bpf_memcpy_builtin(params->smac, (__u8 *)lb_mac, ETH_ALEN);
 		__bpf_memcpy_builtin(params->dmac, (__u8 *)client_mac, ETH_ALEN);
 		params->ifindex = SVC_EGRESS_IFACE;
+	} else if (params->ipv4_src == FRONTEND_IP_LOCAL &&
+		   params->ipv4_dst == CLIENT_IP) {
+		/* The FIB returns the gateway, not the packet destination. */
+		params->ipv4_dst = GATEWAY_IP;
+		if (!(flags & BPF_FIB_LOOKUP_SKIP_NEIGH)) {
+			__bpf_memcpy_builtin(params->smac, (__u8 *)lb_mac, ETH_ALEN);
+			__bpf_memcpy_builtin(params->dmac, (__u8 *)gateway_mac, ETH_ALEN);
+		}
 	} else {
 		__bpf_memcpy_builtin(params->smac, (__u8 *)lb_mac, ETH_ALEN);
 		__bpf_memcpy_builtin(params->dmac, (__u8 *)client_mac, ETH_ALEN);
@@ -156,6 +177,14 @@ mock_ctx_redirect(const struct __sk_buff *ctx __maybe_unused,
 	return CTX_ACT_DROP;
 }
 
+/* Pass ctx to inspect the packet at the helper call, before return. */
+#define redirect_neigh(ifindex, params, plen, flags) \
+	mock_redirect_neigh(ctx, ifindex, params, plen, flags)
+
+static __always_inline int
+mock_redirect_neigh(const struct __ctx_buff *ctx, int ifindex,
+		    const struct bpf_redir_neigh *params, int plen, __u32 flags);
+
 #include "lib/bpf_host.h"
 
 #include "lib/endpoint.h"
@@ -170,6 +199,40 @@ ASSIGN_CONFIG(bool, enable_nodeport, true)
 
 /* Set port ranges to have deterministic source port selection */
 #include "nodeport_defaults.h"
+
+static __always_inline int
+mock_redirect_neigh(const struct __ctx_buff *ctx, int ifindex,
+		    const struct bpf_redir_neigh *params, int plen, __u32 flags)
+{
+	void *data = (void *)(long)ctx_data(ctx);
+	void *data_end = (void *)(long)ctx->data_end;
+	__u32 key = 0;
+	struct mock_settings *settings = map_lookup_elem(&settings_map, &key);
+	struct iphdr *l3 = data + sizeof(struct ethhdr);
+	struct tcphdr *l4;
+
+	if (!settings)
+		return CTX_ACT_DROP;
+
+	settings->redirect_calls++;
+	settings->redirect_ifindex = ifindex;
+	settings->redirect_plen = plen;
+	settings->redirect_flags = flags;
+	settings->redirect_has_params = !!params;
+	if (params)
+		settings->redirect_params = *params;
+	settings->redirect_snat_done = ctx_snat_done(ctx);
+
+	if ((void *)(l3 + 1) > data_end)
+		return CTX_ACT_DROP;
+	l4 = (void *)(l3 + 1);
+	if ((void *)(l4 + 1) > data_end)
+		return CTX_ACT_DROP;
+	settings->redirect_saddr = l3->saddr;
+	settings->redirect_sport = l4->source;
+
+	return CTX_ACT_REDIRECT;
+}
 
 /* Test that a SVC request to a local backend
  * - gets DNATed (but not SNATed)
@@ -282,8 +345,8 @@ int nodeport_local_backend_check(const struct __ctx_buff *ctx)
 }
 
 /* Test that a reply by the local backend gets revDNATed at to-netdev. */
-PKTGEN(PROG_TYPE, "tc_nodeport_local_backend_reply")
-int nodeport_local_backend_reply_pktgen(struct __ctx_buff *ctx)
+static __always_inline int
+local_backend_reply_pktgen(struct __ctx_buff *ctx)
 {
 	struct pktgen builder;
 	struct tcphdr *l4;
@@ -309,14 +372,21 @@ int nodeport_local_backend_reply_pktgen(struct __ctx_buff *ctx)
 	return 0;
 }
 
+PKTGEN(PROG_TYPE, "tc_nodeport_local_backend_reply")
+int nodeport_local_backend_reply_pktgen(struct __ctx_buff *ctx)
+{
+	return local_backend_reply_pktgen(ctx);
+}
+
 SETUP(PROG_TYPE, "tc_nodeport_local_backend_reply")
 int nodeport_local_backend_reply_setup(struct __ctx_buff *ctx)
 {
 	return netdev_send_packet(ctx);
 }
 
-CHECK(PROG_TYPE, "tc_nodeport_local_backend_reply")
-int nodeport_local_backend_reply_check(const struct __ctx_buff *ctx)
+static __always_inline int
+local_backend_reply_check(const struct __ctx_buff *ctx, __u32 expected_status,
+			  const __u8 *expected_dmac)
 {
 	void *data, *data_end;
 	__u32 *status_code;
@@ -334,7 +404,24 @@ int nodeport_local_backend_reply_check(const struct __ctx_buff *ctx)
 
 	status_code = data;
 
-	assert(*status_code == CTX_ACT_OK);
+	assert(*status_code == expected_status);
+	if (expected_status == CTX_ACT_REDIRECT) {
+		__u32 key = 0;
+		struct mock_settings *settings = map_lookup_elem(&settings_map, &key);
+
+		assert(settings);
+		assert(ctx_snat_done(ctx));
+		assert(settings->redirect_calls == 1);
+		assert(settings->redirect_ifindex == DEFAULT_IFACE);
+		assert(settings->redirect_has_params);
+		assert(settings->redirect_plen == sizeof(struct bpf_redir_neigh));
+		assert(settings->redirect_flags == 0);
+		assert(settings->redirect_params.nh_family == AF_INET);
+		assert(settings->redirect_params.ipv4_nh == GATEWAY_IP);
+		assert(settings->redirect_saddr == FRONTEND_IP_LOCAL);
+		assert(settings->redirect_sport == FRONTEND_PORT);
+		assert(settings->redirect_snat_done);
+	}
 
 	l2 = data + sizeof(__u32);
 	if ((void *)l2 + sizeof(struct ethhdr) > data_end)
@@ -350,8 +437,8 @@ int nodeport_local_backend_reply_check(const struct __ctx_buff *ctx)
 
 	if (memcmp(l2->h_source, (__u8 *)lb_mac, ETH_ALEN) != 0)
 		test_fatal("src MAC is not the LB MAC")
-	if (memcmp(l2->h_dest, (__u8 *)client_mac, ETH_ALEN) != 0)
-		test_fatal("dst MAC is not the client MAC")
+	if (memcmp(l2->h_dest, expected_dmac, ETH_ALEN) != 0)
+		test_fatal("dst MAC does not match the selected next hop")
 
 	if (l3->saddr != FRONTEND_IP_LOCAL)
 		test_fatal("src IP hasn't been revNATed to frontend IP");
@@ -372,6 +459,48 @@ int nodeport_local_backend_reply_check(const struct __ctx_buff *ctx)
 		test_fatal("L4 checksum is invalid: %x != %x", l4->check, bpf_htons(0x6149));
 
 	test_finish();
+}
+
+CHECK(PROG_TYPE, "tc_nodeport_local_backend_reply")
+int nodeport_local_backend_reply_check(const struct __ctx_buff *ctx)
+{
+	return local_backend_reply_check(ctx, CTX_ACT_OK, (__u8 *)gateway_mac);
+}
+
+/* A cold neighbour must be resolved after source/port RevDNAT. */
+PKTGEN(PROG_TYPE, "tc_nodeport_local_backend_reply_no_neigh")
+int nodeport_local_backend_reply_no_neigh_pktgen(struct __ctx_buff *ctx)
+{
+	return local_backend_reply_pktgen(ctx);
+}
+
+SETUP(PROG_TYPE, "tc_nodeport_local_backend_reply_no_neigh")
+int nodeport_local_backend_reply_no_neigh_setup(struct __ctx_buff *ctx)
+{
+	__u32 key = 0;
+	struct mock_settings *settings = map_lookup_elem(&settings_map, &key);
+
+	if (!settings)
+		return TEST_ERROR;
+	settings->redirect_calls = 0;
+	settings->fail_fib = true;
+	return netdev_send_packet(ctx);
+}
+
+CHECK(PROG_TYPE, "tc_nodeport_local_backend_reply_no_neigh")
+int nodeport_local_backend_reply_no_neigh_check(const struct __ctx_buff *ctx)
+{
+	__u32 key = 0;
+	struct mock_settings *settings = map_lookup_elem(&settings_map, &key);
+	int ret;
+
+	/* L2 resolution happens when the redirect is executed, after this
+	 * program returns. The reply must already have its Service source.
+	 */
+	ret = local_backend_reply_check(ctx, CTX_ACT_REDIRECT, (__u8 *)client_mac);
+	if (settings)
+		settings->fail_fib = false;
+	return ret;
 }
 
 /* Same scenario as above, but for a different CLIENT_IP_2. Here replies

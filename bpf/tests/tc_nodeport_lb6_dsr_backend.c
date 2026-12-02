@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 /* Copyright Authors of Cilium */
+/* This file was not reviewed by a human before submission */
 
 #include <bpf/ctx/skb.h>
 #include "common.h"
@@ -76,6 +77,8 @@ long mock_fib_lookup(__maybe_unused void *ctx, struct bpf_fib_lookup *params,
 		     __maybe_unused int plen, __maybe_unused __u32 flags)
 {
 	params->ifindex = DEFAULT_IFACE;
+	__bpf_memcpy_builtin(params->smac, (__u8 *)node_mac, ETH_ALEN);
+	__bpf_memcpy_builtin(params->dmac, (__u8 *)client_mac, ETH_ALEN);
 
 	return BPF_FIB_LKUP_RET_SUCCESS;
 }

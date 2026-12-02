@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
 /* Copyright Authors of Cilium */
+/* This file was not reviewed by a human before submission */
 
 #pragma once
 
@@ -278,21 +279,36 @@ static __always_inline bool dsr_is_too_big(struct __ctx_buff *ctx __maybe_unused
 static __always_inline int
 nodeport_fib_lookup_and_redirect(struct __ctx_buff *ctx,
 				 struct bpf_fib_lookup_padded *fib_params,
-				 __s8 *ext_err)
+				 __s8 *ext_err, bool *needs_neigh)
 {
 	__u32 oif;
 	int ret;
 
-	ret = (int)fib_lookup(ctx, &fib_params->l, sizeof(fib_params->l),
-			      fib_lookup_skip_neigh());
+	ret = (int)fib_lookup(ctx, &fib_params->l, sizeof(fib_params->l), 0);
 
 	switch (ret) {
 	case BPF_FIB_LKUP_RET_SUCCESS:
 	case BPF_FIB_LKUP_RET_NO_NEIGH:
 		oif = fib_params->l.ifindex;
 
-		if (oif == CONFIG(interface_ifindex))
+		if (oif == CONFIG(interface_ifindex)) {
+			/* The post-RevDNAT source may select a different next hop
+			 * on the same interface. Preserve the FIB's L2 result.
+			 */
+			if (ret == BPF_FIB_LKUP_RET_NO_NEIGH) {
+				/* Resolve the neighbour after RevDNAT, so a same-device
+				 * redirect cannot send the unmodified backend reply.
+				 */
+				*needs_neigh = true;
+				return CTX_ACT_OK;
+			}
+			if (!THIS_IS_L3_DEV) {
+				if (eth_store_daddr(ctx, fib_params->l.dmac, 0) < 0 ||
+				    eth_store_saddr(ctx, fib_params->l.smac, 0) < 0)
+					return DROP_WRITE_ERROR;
+			}
 			return CTX_ACT_OK;
+		}
 
 		return fib_do_redirect(ctx, true, fib_params, true, ret, oif, ext_err);
 	default:
